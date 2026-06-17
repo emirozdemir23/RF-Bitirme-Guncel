@@ -4,6 +4,7 @@ using System.Windows.Media.Imaging;
 using Microsoft.Win32;
 using System.IO;
 using System.Threading.Tasks;
+using System.Threading;
 using System.IO.Ports;
 using System.Windows.Controls;
 using System.Collections.Generic;
@@ -64,32 +65,41 @@ namespace ProjeWpf1
         // Standart "X" kapatma butonu dahil, pencere her kapanışında portu güvenle bırakır.
         protected override void OnClosing(System.ComponentModel.CancelEventArgs e)
         {
+            _intentionalDisconnect = true; // Çıkışta hata yolunu sustur
+            StopHeartbeat();
             CloseSerialPortSafely();
             base.OnClosing(e);
             Environment.Exit(0); // Instantly terminate all dangling background operations and release file locks
         }
 
-        // Portu işletim sistemi kilidine takılmadan güvenle kapatıp serbest bırakır.
+        // Heartbeat'i tek noktadan, güvenle durdur (yalnızca UI thread'inden çağrılmalı).
+        private void StopHeartbeat()
+        {
+            var t = _heartbeatTimer;
+            if (t != null)
+            {
+                t.Stop();
+                _heartbeatTimer = null;
+            }
+        }
+
+        // Portu işletim sistemi kilidine takılmadan, UI'ı DONDURMADAN güvenle kapatıp serbest bırakır.
         private void CloseSerialPortSafely()
         {
-            if (_serialPort != null)
+            // K3: portu atomik olarak ayır. Bu andan sonra DataReceived/ErrorReceived snapshot'ları null görür.
+            SerialPort? port = Interlocked.Exchange(ref _serialPort, null);
+            if (port == null) return;
+
+            port.DataReceived  -= SerialPort_DataReceived;
+            port.ErrorReceived -= SerialPort_ErrorReceived;
+
+            // K2: kapatma/serbest bırakma ARKA PLAN thread'inde — wedge olmuş bir USB sürücüsü UI'ı asla dondurmasın.
+            Task.Run(() =>
             {
-                try
-                {
-                    if (_serialPort.IsOpen)
-                    {
-                        _serialPort.DiscardInBuffer();
-                        _serialPort.DiscardOutBuffer();
-                        _serialPort.Close();
-                    }
-                }
-                catch { /* Absorb unexpected hardware drop glitches */ }
-                finally
-                {
-                    _serialPort.Dispose();
-                    _serialPort = null;
-                }
-            }
+                try { if (port.IsOpen) { port.DiscardInBuffer(); port.DiscardOutBuffer(); } } catch { }
+                try { port.Close();   } catch { }
+                try { port.Dispose(); } catch { }
+            });
         }
 
         // ==============================================================================
@@ -125,14 +135,9 @@ namespace ProjeWpf1
             if (_serialPort != null && _serialPort.IsOpen)
             {
                 _intentionalDisconnect = true; // Flag clean teardown so the RX worker's catch stays silent
-                if (_heartbeatTimer != null)
-                {
-                    _heartbeatTimer.Stop();
-                    _heartbeatTimer = null;
-                }
-                _serialPort.DataReceived -= SerialPort_DataReceived;
+                StopHeartbeat();
                 _globalTxCount = 0; // Clear rolling counter for the next fresh connection session
-                CloseSerialPortSafely();
+                CloseSerialPortSafely(); // unsubscribe + arka plan kapatma + null'lama hepsi içeride
                 BtnConnect.Content = "CONNECT";
                 BtnConnect.BorderBrush = new System.Windows.Media.SolidColorBrush(System.Windows.Media.Color.FromRgb(0x66, 0xFC, 0xF1));
                 BtnConnect.Foreground = new System.Windows.Media.SolidColorBrush(System.Windows.Media.Color.FromRgb(0x66, 0xFC, 0xF1));
@@ -159,6 +164,7 @@ namespace ProjeWpf1
                     _rxBuffer.Clear(); // Secure new session initialization
                 }
                 _serialPort.DataReceived += SerialPort_DataReceived;
+                _serialPort.ErrorReceived += SerialPort_ErrorReceived; // K1: surprise removal'ı iç event thread'inden yakala
 
                 // Initialize Keep-Alive Heartbeat Timer (Every 2 seconds)
                 _heartbeatTimer = new System.Windows.Threading.DispatcherTimer();
@@ -315,24 +321,29 @@ namespace ProjeWpf1
         // '<' başlangıç + XOR checksum + geçerli bitiş baytı ile 32 byte'lık çerçeveyi ayıklar.
         private void SerialPort_DataReceived(object sender, SerialDataReceivedEventArgs e)
         {
+            // K3: yerel snapshot. Eşzamanlı teardown _serialPort'u null yaparsa NRE ile çökmek yerine
+            // geçerli referansla devam eder; dispose sonrası erişim catch'e düşer.
+            SerialPort? port = _serialPort;
+            if (port == null) return;
+
             try
             {
-                if (_serialPort == null || !_serialPort.IsOpen) return;
+                if (!port.IsOpen) return;
 
-                // Lock'u sadece _rxBuffer okuma/ayıklama için daralt; doğrulanan çerçeveleri
-                // yerel listede topla, UI işlemini (ProcessValidRadioFrame/Dispatcher) lock DIŞINDA yap.
+                // K4: porttan okuma LOCK DIŞINDA. Bloklayan I/O artık _bufferLock altında tutulmuyor.
+                int available = port.BytesToRead;
+                if (available <= 0) return;
+
+                byte[] chunk = new byte[available];
+                int read = port.Read(chunk, 0, available);
+
+                // Lock'u sadece _rxBuffer mutasyonu + frame ayıklama için daralt; UI işlemini lock DIŞINDA yap.
                 var validFrames = new List<byte[]>();
 
                 lock (_bufferLock)
                 {
                     // Gelen tüm baytları parça-tamponuna O(1) enqueue ile ekle.
-                    int available = _serialPort.BytesToRead;
-                    if (available > 0)
-                    {
-                        byte[] chunk = new byte[available];
-                        int read = _serialPort.Read(chunk, 0, available);
-                        for (int i = 0; i < read; i++) _rxBuffer.Enqueue(chunk[i]);
-                    }
+                    for (int i = 0; i < read; i++) _rxBuffer.Enqueue(chunk[i]);
 
                     // Process as long as a full 32-byte RF frame is available
                     while (_rxBuffer.Count >= 32)
@@ -387,41 +398,39 @@ namespace ProjeWpf1
             }
             catch (Exception ex)
             {
-                if (_intentionalDisconnect) return; // Clean manual disconnect — suppress error path
+                HandlePortFailure(ex);
+            }
+        }
 
-                // Non-blocking UI Thread report of genuine hardware failure
-                Dispatcher.BeginInvoke(new Action(() =>
+        // K1: seri donanım hatası — surprise removal'da port'un iç event thread'inde tetiklenir.
+        private void SerialPort_ErrorReceived(object sender, SerialErrorReceivedEventArgs e)
+        {
+            HandlePortFailure(new IOException($"Seri port donanım hatası: {e.EventType}"));
+        }
+
+        // Tüm RX/port hata yollarının tek, çökmeye dayanıklı çıkışı.
+        private void HandlePortFailure(Exception ex)
+        {
+            if (_intentionalDisconnect) return; // temiz manuel disconnect — sessiz kal
+
+            CloseSerialPortSafely(); // arka plan kapatma + portu atomik null'lama (K2/K3)
+
+            Dispatcher.BeginInvoke(new Action(() =>
+            {
+                StopHeartbeat();
+
+                if (TxtStatusLog != null)
                 {
-                    if (_heartbeatTimer != null)
-                    {
-                        _heartbeatTimer.Stop();
-                        _heartbeatTimer = null;
-                    }
-
-                    // 1. Update status log with the failure cause (visible to user/developer)
                     TxtStatusLog.Text = $"BAĞLANTI KOPARILDI: {ex.Message}";
                     TxtStatusLog.Foreground = System.Windows.Media.Brushes.Red;
-
-                    // 2. Flip connection-dependent UI back to safe default states
-                    BtnConnect.Content = "CONNECT";
-                    BtnConnect.BorderBrush = new System.Windows.Media.SolidColorBrush(System.Windows.Media.Color.FromRgb(0x66, 0xFC, 0xF1));
-                    BtnConnect.Foreground = new System.Windows.Media.SolidColorBrush(System.Windows.Media.Color.FromRgb(0x66, 0xFC, 0xF1));
-                    ToggleHardwareControls(false);
-                }));
-
-                // 3. Cleanly close the crippled port to free system resources without crashing
-                try
-                {
-                    if (_serialPort != null && _serialPort.IsOpen)
-                    {
-                        _serialPort.DataReceived -= SerialPort_DataReceived;
-                        _serialPort.Close();
-                        _serialPort.Dispose();
-                        _serialPort = null;
-                    }
                 }
-                catch { /* Suppress secondary cleanup exceptions */ }
-            }
+
+                // Flip connection-dependent UI back to safe default states
+                BtnConnect.Content = "CONNECT";
+                BtnConnect.BorderBrush = new System.Windows.Media.SolidColorBrush(System.Windows.Media.Color.FromRgb(0x66, 0xFC, 0xF1));
+                BtnConnect.Foreground = new System.Windows.Media.SolidColorBrush(System.Windows.Media.Color.FromRgb(0x66, 0xFC, 0xF1));
+                ToggleHardwareControls(false);
+            }));
         }
 
         // ==============================================================================
@@ -538,6 +547,8 @@ namespace ProjeWpf1
 
         private void BtnKapat_Click(object sender, RoutedEventArgs e)
         {
+            _intentionalDisconnect = true;
+            StopHeartbeat();
             CloseSerialPortSafely();
             Application.Current.Shutdown();
         }

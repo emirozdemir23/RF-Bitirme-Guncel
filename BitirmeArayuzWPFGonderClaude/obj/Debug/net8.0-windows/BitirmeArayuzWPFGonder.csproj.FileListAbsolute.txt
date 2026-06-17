@@ -39,3 +39,4 @@ C:\Users\cğjiğl\Desktop\bitirme deneme\BitirmeArayuzWPFGonderClaude\obj\Debug\
 C:\Users\cğjiğl\Desktop\bitirme deneme\BitirmeArayuzWPFGonderClaude\obj\Debug\net8.0-windows\BitirmeArayuzWPFGonder.pdb
 C:\Users\cğjiğl\Desktop\bitirme deneme\BitirmeArayuzWPFGonderClaude\obj\Debug\net8.0-windows\BitirmeArayuzWPFGonder.genruntimeconfig.cache
 C:\Users\cğjiğl\Desktop\bitirme deneme\BitirmeArayuzWPFGonderClaude\obj\Debug\net8.0-windows\ref\BitirmeArayuzWPFGonder.dll
+C:\Users\cğjiğl\Desktop\bitirme deneme\BitirmeArayuzWPFGonderClaude\obj\Debug\net8.0-windows\BitirmeArayuzWPFGonder.sourcelink.json

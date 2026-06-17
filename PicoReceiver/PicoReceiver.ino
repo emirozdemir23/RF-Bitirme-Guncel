@@ -2,6 +2,7 @@
 #include <RF24.h>
 #include <DHT.h>
 #include <hardware/watchdog.h>
+#include "pico/mutex.h"   // çekirdekler arası mutex
 
 #define DHTPIN  22
 #define DHTTYPE DHT11
@@ -12,7 +13,7 @@ unsigned long lastDHTTime = 0;
 unsigned long lastMQ5Time = 0;
 
 // ─── RUNTIME-ADJUSTABLE TELEMETRY REFRESH RATE (set via WPF cmd 0x05) ───
-unsigned long statsRefreshInterval = 1000; // ms, default 1s
+volatile unsigned long statsRefreshInterval = 1000; // ms, default 1s — Core0 yazar, Core1 okur
 
 #define BUZZER_PIN 15 // GP15 (Physical Pin 20)
 
@@ -56,10 +57,61 @@ bool gasAlarmActive = false;
 unsigned long lastSirenTime = 0;
 bool sirenState = false;
 
+// ─── INTER-CORE PAYLAŞIMLI DURUM ──────────────────────────────────────────────
+// Core0 = RF + paket işleme + MQ5/alarm/siren.  Core1 = Serial1(Nextion) + DHT11.
+// radio/SPI'ye SADECE Core0, Serial1/dht'ye SADECE Core1 dokunur.
+
+// Core0 -> Core1 ekran komut posta kutusu (tek yazan/tek okuyan, 32-bit hizalı = atomik)
+volatile bool    nxClearReq    = false;  // 0x03: temizle + sleep=0 + dim=100 (normale dön)
+volatile bool    nxSleepReq    = false;  // 0xFF: temizle + sleep=1
+volatile int8_t  nxDimReq      = -1;     // 0x04: -1 yok / 0 kapat / 100 aç
+volatile int16_t nxPicReq      = -1;     // 0x02: -1 yok / 7..20 resim ID
+volatile bool    nxConnLostMsg = false;  // bağlantı koptu satırını bas
+volatile bool    nxReconnMsg   = false;  // yeniden bağlandı satırını bas
+
+// Core0 hesaplar, Core1 ekrana basar
+volatile int           sharedGasValue = 0;
+volatile unsigned long sharedCsharpTx = 0;
+volatile unsigned long sharedPicoRx   = 0;
+
+// DHT sağlığı: Core1 üretir, Core0 (0x09 self-test) okur
+volatile bool sharedDhtOk = false;
+
+// Core0 -> Core1 metin teslimi (çok-byte => mutex korumalı)
+mutex_t       textMutex;
+char          inboundText[TEXT_BUF];
+volatile bool inboundTextReady = false;
+
 uint8_t calcChecksum(const uint8_t* f) {
   uint8_t c = 0;
   for (uint8_t i = 1; i <= 29; i++) c ^= f[i];
   return c;
+}
+
+// ─── RF GÖNDERİM YARDIMCILARI (SADECE CORE 0 — radio/SPI'ye tek çekirdek dokunur) ───
+void rfSendReliable(uint8_t* f) {
+  radio.stopListening();
+  bool ok = false;
+  for (int i = 0; i < 3; i++) { if (radio.write(f, FRAME_SIZE)) { ok = true; break; } delay(1); }
+  if (!ok) radio.flush_tx();
+  radio.txStandBy(); // Drain TX FIFO over the air before flipping CE for RX
+  radio.startListening();
+}
+
+void sendEmergencyFrame(uint8_t type) {
+  uint8_t t[32]; memset(t, 0, sizeof(t));
+  t[0] = '<'; t[1] = 0x07; t[2] = 0; t[3] = type;
+  uint8_t cs = 0; for (uint8_t i = 1; i <= 29; i++) cs ^= t[i];
+  t[30] = cs; t[31] = '$';
+  rfSendReliable(t);
+}
+
+void sendGasAlarm(int raw) {
+  uint8_t a[32]; memset(a, 0, sizeof(a));
+  a[0] = '<'; a[1] = 0x08; a[3] = (raw >> 8) & 0xFF; a[4] = raw & 0xFF;
+  uint8_t cs = 0; for (uint8_t i = 1; i <= 29; i++) cs ^= a[i];
+  a[30] = cs; a[31] = '$';
+  rfSendReliable(a);
 }
 
 void nextionEnd() {
@@ -104,14 +156,16 @@ void pushTerminalLine(const char* srcLine) {
   updateNextionTerminal();
 }
 
-// Terminal belleğini (4 satır + scroller kuyruğu + paket tamponu) tamamen sıfırla.
+// Görüntü belleğini (4 satır + scroller kuyruğu) sıfırla — SADECE CORE 1 çağırır.
 // CLEAR/INTERRUPT/CONNECTION-LOST sonrası eski metnin ekrana geri sızmasını engeller.
-void clearTerminalBuffers() {
+// NOT: textBuf/textLen Core0'a aittir; onun sıfırlaması dispatch() içinde yapılır.
+void clearDisplay() {
   for (uint8_t i = 0; i < 4; i++) displayLines[i][0] = '\0';
   printQueue[0] = '\0';
-  textLen = 0;
 }
 
+// ─── PAKET YÖNLENDİRİCİ (SADECE CORE 0) — Serial1'e ASLA DOKUNMAZ ───
+// Ekran komutları posta kutusuna yazılır; Core1 (loop1) bunları Nextion'a basar.
 void dispatch() {
   switch (frame[1]) {
     case 0x00: {
@@ -127,53 +181,26 @@ void dispatch() {
       for (uint8_t i = 1; i <= 29; i++) cs ^= reply[i];
       reply[30] = cs;
       reply[31] = '$';
-
-      // ACK tabanlı güvenilir gönderim: en fazla 3 deneme
-      radio.stopListening();
-      bool success = false;
-      for (int i = 0; i < 3; i++) {
-        if (radio.write(reply, sizeof(reply))) {
-          success = true;
-          break;
-        }
-        delay(1);
-      }
-      if (!success) radio.flush_tx();
-      radio.txStandBy(); // Drain TX FIFO over the air before flipping CE for RX
-      radio.startListening();
+      rfSendReliable(reply);
       break;
     }
 
     case 0x09: {
-      // Deep self-test: gerçek sensör okumaları ile DHT11 ve MQ5 sağlığını doğrula
+      // Deep self-test: DHT artık Core1'de → sağlığı paylaşılan bayraktan al; MQ5 Core0'da
       uint8_t reply[32];
       memset(reply, 0, sizeof(reply));
       reply[0] = '<';
       reply[1] = 0x09;                              // Self-test response command
+      reply[2] = sharedDhtOk ? 0x01 : 0x00;        // DHT durumu (Core1 üretir)
 
-      float t = dht.readTemperature();
-      reply[2] = isnan(t) ? 0x00 : 0x01;           // DHT durumu
-
-      int gas = analogRead(MQ5PIN);
+      int gas = analogRead(MQ5PIN);                 // MQ5 Core0'da kalır (ADC)
       reply[3] = (gas >= 50 && gas <= 4080) ? 0x01 : 0x00; // MQ5 durumu (kopuk/kısa devre tespiti)
 
       uint8_t cs = 0;
       for (uint8_t i = 1; i <= 29; i++) cs ^= reply[i];
       reply[30] = cs;
       reply[31] = '$';
-
-      radio.stopListening();
-      bool success = false;
-      for (int i = 0; i < 3; i++) {
-        if (radio.write(reply, sizeof(reply))) {
-          success = true;
-          break;
-        }
-        delay(1);
-      }
-      if (!success) radio.flush_tx();
-      radio.txStandBy();
-      radio.startListening();
+      rfSendReliable(reply);
       break;
     }
 
@@ -181,37 +208,35 @@ void dispatch() {
       if (frame[2] == 0) {
         textLen = 0; // Guard against multi-packet frame drops corrupting buffer index
       }
-      appendText();
+      appendText();                                 // textBuf/textLen Core0'a ait
       if (frame[31] == '$') {
         textBuf[textLen] = '\0';
-        Serial.println(textBuf);
-        if (strlen(printQueue) + strlen(textBuf) + 2 < TEXT_BUF) {
-            strcat(printQueue, textBuf);
-            strcat(printQueue, " "); // Mesajlar birbirine yapışmasın
+        Serial.println(textBuf);                    // USB debug — Core0
+        // Tamamlanan mesajı Core1'e teslim et (printQueue/scroller Core1'de)
+        mutex_enter_blocking(&textMutex);
+        if (!inboundTextReady) {
+          strncpy(inboundText, textBuf, TEXT_BUF - 1);
+          inboundText[TEXT_BUF - 1] = '\0';
+          inboundTextReady = true;
         }
+        mutex_exit(&textMutex);
         textLen = 0;
       }
       break;
 
     case 0x02: {
       uint8_t picId = frame[3];
-      if (picId >= 7 && picId <= 20) {
-        Serial1.print("p7.pic=");
-        Serial1.print(picId);
-        nextionEnd();
-      }
+      if (picId >= 7 && picId <= 20) nxPicReq = picId; // Core1 p7.pic basacak
       break;
     }
 
     case 0x03:
-      clearTerminalBuffers(); // K1: bellek temizlenmezse scroller eski metni geri basar
-      Serial1.print("t3.txt=\"\"");
-      nextionEnd();
+      textLen = 0;            // Core0'ın metin tamponunu sıfırla
+      nxClearReq = true;      // Core1: temizle + sleep=0 + dim=100 (normale dön)
       break;
 
     case 0x04:
-      Serial1.print(frame[3] ? "dim=100" : "dim=0");
-      nextionEnd();
+      nxDimReq = frame[3] ? 100 : 0; // Core1 dim uygulayacak
       break;
 
     case 0x05: {
@@ -231,11 +256,8 @@ void dispatch() {
     }
 
     case 0xFF:
-      clearTerminalBuffers(); // K1: interrupt sonrası kuyrukta kalan metin geri sızmasın
-      Serial1.print("t3.txt=\"\"");
-      nextionEnd();
-      Serial1.print("sleep=1");
-      nextionEnd();
+      textLen = 0;            // Core0'ın metin tamponunu sıfırla
+      nxSleepReq = true;      // Core1: temizle + sleep=1
       break;
 
     default:
@@ -243,12 +265,15 @@ void dispatch() {
   }
 }
 
+// ══════════════════════════════════════════════════════════════════════════════
+// CORE 0 — RF dinleme + paket işleme + MQ5/gaz alarmı/siren + watchdog
+// radio/SPI'ye SADECE bu çekirdek dokunur. Serial1/DHT yok.
+// ══════════════════════════════════════════════════════════════════════════════
 void setup() {
   Serial.begin(115200);
   pinMode(LED_BUILTIN, OUTPUT);
-  Serial1.setTX(NX_TX);
-  Serial1.setRX(NX_RX);
-  Serial1.begin(9600);
+
+  mutex_init(&textMutex); // Core0↔Core1 metin teslim kilidi
 
   SPI.setSCK(RF_SCK);
   SPI.setTX(RF_MOSI);
@@ -260,7 +285,7 @@ void setup() {
   radio.setRetries(5, 5); // HW retry bütçesi sınırlı: link kopuğunda loop'u kilitlemesin (~7.5ms)
   radio.enableAckPayload();
 
-  delay(2000); // USB Seri portun ekrana yansıması için 2 saniye bekleme süresi
+  delay(50);
   if (radio.isChipConnected()) {
       Serial.println("PICO - nRF Baglantisi: BASARILI");
   } else {
@@ -274,27 +299,12 @@ void setup() {
   radio.openReadingPipe(1, pipeAddress);
   radio.startListening();
 
-  delay(500); // Short delay to allow Nextion to boot up completely
-  Serial1.print("t3.font=3");
-  nextionEnd();
-  Serial1.print("t3.xcen=0");
-  nextionEnd();
-  Serial1.print("t3.ycen=0");
-  nextionEnd();
-  Serial1.print("t6.xcen=0");
-  nextionEnd();
-  Serial1.print("t5.xcen=2");
-  nextionEnd();
-  Serial1.print("t1.font=2");
-  nextionEnd();
-
-  dht.begin();
   analogReadResolution(12); // MQ5 için 12-bit ADC (0..4095)
   pinMode(MQ5PIN, INPUT);
   pinMode(BUZZER_PIN, OUTPUT);
   digitalWrite(BUZZER_PIN, LOW);
 
-  // İşlemci kilitlenmelerine karşı 8 saniyelik donanımsal watchdog
+  // İşlemci kilitlenmelerine karşı 8 saniyelik donanımsal watchdog (Core0 besler)
   watchdog_enable(8000, 1);
 }
 
@@ -307,61 +317,13 @@ void loop() {
 
   watchdog_update(); // Donanımsal watchdog'u besle (8s içinde reset olmasını engelle)
 
-  // ─── NON-BLOCKING NEXTION EMERGENCY BUTTON PARSER (ID 17) ───
-  static byte nexBuf[7];
-  static byte nexIdx = 0;
-  while (Serial1.available() > 0) {
-    byte c = Serial1.read();
-    if (nexIdx == 0 && c != 0x65) continue; // Sync on touch event header
-    nexBuf[nexIdx++] = c;
-    if (nexIdx == 7) {
-      // Verify: Header=0x65, Pressed=0x01, terminator triple-0xFF.
-      // Map Nextion CompID -> emergency type payload (Saglik=0x01, Kurtarma=0x02, Erzak=0x03)
-      uint8_t emergencyType = 0;
-      switch (nexBuf[2]) {
-        case 0x11: emergencyType = 0x01; break; // CompID 17 → Saglik
-        case 0x12: emergencyType = 0x02; break; // CompID 18 → Kurtarma
-        case 0x13: emergencyType = 0x03; break; // CompID 19 → Erzak
-        default:   emergencyType = 0;    break; // Unknown component → ignore
-      }
-      // O1: Pico tarafı debounce — jüri saniyede 10 kez bassa bile her olay 22ms'lik
-      // bloklayan RF yazımı tetiklemesin; loop'u tıkamasın (C# zaten 2sn debounce'lu).
-      static unsigned long lastEmergencySend = 0;
-      if (emergencyType != 0 && nexBuf[0] == 0x65 && nexBuf[3] == 0x01 &&
-          nexBuf[4] == 0xFF && nexBuf[5] == 0xFF && nexBuf[6] == 0xFF &&
-          (millis() - lastEmergencySend > 500)) {
-        lastEmergencySend = millis();
-        // Construct protocol-compliant 32-byte Emergency RF Frame to WPF
-        // Command 0x07 (disambiguated from C# downlink 0x06 module-mask)
-        uint8_t txFrame[32];
-        memset(txFrame, 0, sizeof(txFrame));
-        txFrame[0] = '<';            // Protocol header
-        txFrame[1] = 0x07;           // Command Code: Emergency Alert (uplink)
-        txFrame[2] = 0;              // Sequence
-        txFrame[3] = emergencyType;  // Payload: which emergency button was pressed
-        uint8_t cs = 0;
-        for (uint8_t i = 1; i <= 29; i++) cs ^= txFrame[i];
-        txFrame[30] = cs;      // XOR checksum
-        txFrame[31] = '$';     // Footer
-
-        // ACK tabanlı güvenilir gönderim: en fazla 3 deneme
-        radio.stopListening();
-        bool success = false;
-        for (int i = 0; i < 3; i++) {
-          if (radio.write(txFrame, sizeof(txFrame))) {
-            success = true;
-            break;
-          }
-          delay(1);
-        }
-        if (!success) radio.flush_tx();
-        radio.txStandBy(); // Drain TX FIFO over the air before flipping CE for RX
-        radio.startListening();
-      }
-      nexIdx = 0; // Reset Nextion parsing buffer
-    }
+  // ─── CORE 1'DEN ACİL BUTON SİNYALİ -> RF GÖNDER (radio yalnızca Core0) ───
+  while (rp2040.fifo.available()) {
+    uint32_t emergencyType = rp2040.fifo.pop();
+    if (emergencyType >= 1 && emergencyType <= 3) sendEmergencyFrame((uint8_t)emergencyType);
   }
 
+  // ─── RF ALIM + PAKET İŞLEME ───
   if (radio.available()) {
     radio.read(frame, FRAME_SIZE);
 
@@ -385,6 +347,7 @@ void loop() {
 
       dispatch();
       lastPacketTime = millis();
+      sharedPicoRx = picoRxCount; sharedCsharpTx = csharpTxCount; // Core1 t1 için yayınla
       if (connectionLost) {
         connectionLost = false;
         // Smart session detector: only reset counters if C#'s counter actually went
@@ -396,7 +359,7 @@ void loop() {
         }
         // Pure RF range drop: leave counters intact — the tracking logic above already
         // folded this frame's delta in correctly.
-        pushTerminalLine("[SYSTEM RECONNECTED]     ");
+        nxReconnMsg = true; // Core1 "[SYSTEM RECONNECTED]" satırını basacak
       }
     }
   }
@@ -404,17 +367,103 @@ void loop() {
   if (hasFirstConnection && (millis() - lastPacketTime > 5000)) {
     if (!connectionLost) {
       connectionLost = true;
-      clearTerminalBuffers(); // K1: kopma anında yarım metin/kuyruk temizlensin, mesaj net kalsın
-      pushTerminalLine("[CONNECTION LOST ERROR]  ");
+      nxConnLostMsg = true; // Core1: temizle + "[CONNECTION LOST ERROR]" bas
     }
   }
 
-  // ─── NON-BLOCKING DHT11 TELEMETRY (2s INTERVAL → NEXTION t6) ───
+  // ─── NON-BLOCKING MQ5 GAS SENSOR + ALARM (RF) + SİREN (buzzer) — hepsi Core0 ───
+  if (millis() - lastMQ5Time > statsRefreshInterval) {
+    lastMQ5Time = millis();
+
+    int rawGasValue = analogRead(MQ5PIN);
+    if (rawGasValue > 4080) rawGasValue = 4080; // Üst sınırda kırp
+    sharedGasValue = rawGasValue;               // Core1 t5 için yayınla
+
+    // ─── GAS THRESHOLD ALARM (raw > 1000 → siren + 0x08 uplink burst) ───
+    if (rawGasValue > 1000) {
+      gasAlarmActive = true;
+      sendGasAlarm(rawGasValue);
+    } else {
+      if (gasAlarmActive) {
+        gasAlarmActive = false;
+        digitalWrite(BUZZER_PIN, LOW); // Force silence instantly when clear
+      }
+    }
+  }
+
+  // ─── NON-BLOCKING 150ms AMBULANCE SIREN OSCILLATOR (GP15) ───
+  if (gasAlarmActive && (millis() - lastSirenTime > 150)) {
+    lastSirenTime = millis();
+    sirenState = !sirenState;
+    digitalWrite(BUZZER_PIN, sirenState ? HIGH : LOW);
+  }
+}
+
+// ══════════════════════════════════════════════════════════════════════════════
+// CORE 1 — Serial1 (Nextion) + DHT11.  Serial1/dht'ye SADECE bu çekirdek dokunur.
+// Core0'dan posta kutusu (nx* bayrakları + textMutex) ve FIFO ile haberleşir.
+// ══════════════════════════════════════════════════════════════════════════════
+void setup1() {
+  Serial1.setTX(NX_TX);
+  Serial1.setRX(NX_RX);
+  Serial1.begin(9600);
+
+  dht.begin();
+
+  delay(500); // Nextion'ın tam açılması için kısa bekleme
+  Serial1.print("dim=100"); nextionEnd();  // arka ışığı garanti aç
+  Serial1.print("sleep=0");  nextionEnd();  // olası uyku modundan çık
+  Serial1.print("t3.font=3"); nextionEnd();
+  Serial1.print("t3.xcen=0"); nextionEnd();
+  Serial1.print("t3.ycen=0"); nextionEnd();
+  Serial1.print("t6.xcen=0"); nextionEnd();
+  Serial1.print("t5.xcen=2"); nextionEnd();
+  Serial1.print("t1.font=2"); nextionEnd();
+}
+
+void loop1() {
+  // ─── 1) CORE0'DAN EKRAN KOMUTLARI (posta kutusu) ───
+  if (nxClearReq) {
+    nxClearReq = false;
+    clearDisplay();
+    Serial1.print("sleep=0"); nextionEnd();  // 0xFF ile uyutulmuşsa uyandır
+    Serial1.print("dim=100"); nextionEnd();  // dim=0 karartmasını geri al
+    Serial1.print("t3.txt=\"\""); nextionEnd();
+  }
+  if (nxSleepReq) {
+    nxSleepReq = false;
+    clearDisplay();
+    Serial1.print("t3.txt=\"\""); nextionEnd();
+    Serial1.print("sleep=1"); nextionEnd();
+  }
+  if (nxDimReq >= 0) {
+    int8_t d = nxDimReq; nxDimReq = -1;
+    Serial1.print(d > 0 ? "dim=100" : "dim=0"); nextionEnd();
+  }
+  if (nxPicReq >= 0) {
+    int16_t id = nxPicReq; nxPicReq = -1;
+    Serial1.print("p7.pic="); Serial1.print(id); nextionEnd();
+  }
+  if (nxConnLostMsg) { nxConnLostMsg = false; clearDisplay(); pushTerminalLine("[CONNECTION LOST ERROR]  "); }
+  if (nxReconnMsg)   { nxReconnMsg = false;   pushTerminalLine("[SYSTEM RECONNECTED]     "); }
+
+  // ─── 2) CORE0'DAN METİN TESLİMİ -> scroller kuyruğu ───
+  if (inboundTextReady) {
+    mutex_enter_blocking(&textMutex);
+    if (strlen(printQueue) + strlen(inboundText) + 2 < TEXT_BUF) {
+      strcat(printQueue, inboundText);
+      strcat(printQueue, " "); // Mesajlar birbirine yapışmasın
+    }
+    inboundTextReady = false;
+    mutex_exit(&textMutex);
+  }
+
+  // ─── 3) NON-BLOCKING DHT11 (2s) -> t6 + sharedDhtOk ───
   if (millis() - lastDHTTime > 2000) {
     lastDHTTime = millis();
     float h = dht.readHumidity();
     float t = dht.readTemperature();
-
+    sharedDhtOk = !isnan(t);                  // self-test (Core0 0x09) için
     if (!isnan(h) && !isnan(t)) {
       Serial1.print("t6.txt=\"Isi: ");
       Serial1.print((int)t);
@@ -425,71 +474,24 @@ void loop() {
     }
   }
 
-  // ─── NON-BLOCKING MQ5 GAS SENSOR TELEMETRY (1s INTERVAL -> NEXTION t5) ───
-  if (millis() - lastMQ5Time > statsRefreshInterval) {
-    lastMQ5Time = millis();
-
-    int rawGasValue = analogRead(MQ5PIN);
-    if (rawGasValue > 4080) rawGasValue = 4080; // Üst sınırda kırp
-
-    // ─── GAS THRESHOLD ALARM (raw > 1000 → siren + 0x08 uplink burst) ───
-    if (rawGasValue > 1000) {
-      gasAlarmActive = true;
-
-      uint8_t alarmFrame[32];
-      memset(alarmFrame, 0, sizeof(alarmFrame));
-      alarmFrame[0] = '<';
-      alarmFrame[1] = 0x08; // Gas Alarm Command Code
-      alarmFrame[3] = (rawGasValue >> 8) & 0xFF;
-      alarmFrame[4] = rawGasValue & 0xFF;
-
-      uint8_t cs = 0;
-      for (uint8_t i = 1; i <= 29; i++) cs ^= alarmFrame[i];
-      alarmFrame[30] = cs;
-      alarmFrame[31] = '$';
-
-      radio.stopListening();
-      bool success = false;
-      for (int i = 0; i < 3; i++) {
-        if (radio.write(alarmFrame, sizeof(alarmFrame))) {
-          success = true;
-          break;
-        }
-        delay(1);
-      }
-      if (!success) radio.flush_tx();
-      radio.txStandBy();
-      radio.startListening();
-    } else {
-      if (gasAlarmActive) {
-        gasAlarmActive = false;
-        digitalWrite(BUZZER_PIN, LOW); // Force silence instantly when clear
-      }
-    }
-
-    // Format message layout: "Gaz: [Value] ppm"
+  // ─── 4) GAZ + SİNYAL İSTATİSTİKLERİ (Core0 verisinden) -> t5 / t1 ───
+  static unsigned long lastStatsTime = 0;
+  if (millis() - lastStatsTime > statsRefreshInterval) {
+    lastStatsTime = millis();
     Serial1.print("t5.txt=\"Gaz: ");
-    Serial1.print(rawGasValue);
+    Serial1.print(sharedGasValue);
     Serial1.print(" ppm\"");
     nextionEnd();
 
-    // ─── PDR / SIGNAL STATS REFRESH (Nextion t1) ───
     Serial1.print("t1.txt=\"Sinyal: ");
-    Serial1.print(csharpTxCount);
+    Serial1.print(sharedCsharpTx);
     Serial1.print(" / ");
-    Serial1.print(picoRxCount);
+    Serial1.print(sharedPicoRx);
     Serial1.print("\"");
     nextionEnd();
   }
 
-  // ─── NON-BLOCKING 150ms AMBULANCE SIREN OSCILLATOR (GP15) ───
-  if (gasAlarmActive && (millis() - lastSirenTime > 150)) {
-    lastSirenTime = millis();
-    sirenState = !sirenState;
-    digitalWrite(BUZZER_PIN, sirenState ? HIGH : LOW);
-  }
-
-  // ─── NON-BLOCKING TEXT SCROLLER (1 SN ARALIKLI) ───
+  // ─── 5) NON-BLOCKING TEXT SCROLLER (1 SN ARALIKLI) ───
   if (strlen(printQueue) > 0 && millis() - lastScrollTime > 1000) {
     lastScrollTime = millis();
     int chunkLen = 32;
@@ -502,5 +504,34 @@ void loop() {
     pushTerminalLine(chunk);
 
     memmove(printQueue, printQueue + n, len - n + 1);
+  }
+
+  // ─── 6) NEXTION DOKUNMATİK (ACİL BUTON) PARSER -> Core0'a FIFO ile bildir ───
+  static byte nexBuf[7];
+  static byte nexIdx = 0;
+  while (Serial1.available() > 0) {
+    byte c = Serial1.read();
+    if (nexIdx == 0 && c != 0x65) continue; // Sync on touch event header
+    nexBuf[nexIdx++] = c;
+    if (nexIdx == 7) {
+      // Map Nextion CompID -> emergency type payload (Saglik=1, Kurtarma=2, Erzak=3)
+      uint8_t emergencyType = 0;
+      switch (nexBuf[2]) {
+        case 0x11: emergencyType = 1; break; // CompID 17 → Saglik
+        case 0x12: emergencyType = 2; break; // CompID 18 → Kurtarma
+        case 0x13: emergencyType = 3; break; // CompID 19 → Erzak
+        default:   emergencyType = 0; break; // Unknown component → ignore
+      }
+      // O1: Pico tarafı debounce (C# zaten 2sn debounce'lu). Radio'ya dokunmuyoruz;
+      // sadece Core0'a FIFO ile bildiriyoruz, RF gönderimi Core0 yapar.
+      static unsigned long lastEmergencySend = 0;
+      if (emergencyType != 0 && nexBuf[0] == 0x65 && nexBuf[3] == 0x01 &&
+          nexBuf[4] == 0xFF && nexBuf[5] == 0xFF && nexBuf[6] == 0xFF &&
+          (millis() - lastEmergencySend > 500)) {
+        lastEmergencySend = millis();
+        rp2040.fifo.push_nb(emergencyType); // Core0 RF gönderecek
+      }
+      nexIdx = 0; // Reset Nextion parsing buffer
+    }
   }
 }

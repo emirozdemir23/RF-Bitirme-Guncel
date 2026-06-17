@@ -14,7 +14,7 @@ using System.Reflection;
 [assembly: System.Reflection.AssemblyCompanyAttribute("BitirmeArayuzWPFGonder")]
 [assembly: System.Reflection.AssemblyConfigurationAttribute("Debug")]
 [assembly: System.Reflection.AssemblyFileVersionAttribute("1.0.0.0")]
-[assembly: System.Reflection.AssemblyInformationalVersionAttribute("1.0.0")]
+[assembly: System.Reflection.AssemblyInformationalVersionAttribute("1.0.0+ffb204e650e3e93fc29201605ee2feadb80de6fb")]
 [assembly: System.Reflection.AssemblyProductAttribute("BitirmeArayuzWPFGonder")]
 [assembly: System.Reflection.AssemblyTitleAttribute("BitirmeArayuzWPFGonder")]
 [assembly: System.Reflection.AssemblyVersionAttribute("1.0.0.0")]
